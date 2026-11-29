@@ -451,6 +451,9 @@ def check_parameters_for_stupid_errors( file ):
             print(L)
             bcolors.err('Insect placed outside of domain?' )
         
+        if body_motion == "tethered" and mask_time_independent_part== False:
+            bcolors.err("Body motion is tethered and mask_time_independent_part=0 -> unneccesary performance penalty. Set mask_time_independent_part=1.")
+        
         # now, at last, we need to increment insect_id for the next insect, if any
         insect_id += 1
     
