@@ -8,7 +8,6 @@ Created on Wed Oct 11 09:11:47 2017
 
 
 import numpy as np
-import numpy.ma as ma
 import glob
 from warnings import warn
 
@@ -977,7 +976,7 @@ def read_kinematics_file( fname, unit_out='deg' ):
             unit_in = 'deg'
             
         # options tolerated by FLUSI/WABBIT
-        if unit_in == ["radian","RADIAN","Radian","radiant","RADIANT","Radiant","rad","RAD"]:
+        if unit_in in ["radian","RADIAN","Radian","radiant","RADIANT","Radiant","rad","RAD"]:
             # simplified to deg/rad
             unit_in = 'rad'
         
@@ -1090,6 +1089,104 @@ def csv_kinematics_file(fname):
     
     write_csv_file( fname.replace('.ini', '.csv'), d, header=['time', 'phi', 'alpha', 'theta'], sep=';')
 
+def eval_wing_kinematics_inifile(PARAMS, wing, nt=1000, unit_out='deg'):
+    """
+    Evaluate the wing kinematics (phi, alpha, theta) of one wing of an insect
+    defined in the WABBIT parameter file PARAMS.
+
+    Only file-based kinematics are supported:
+      * FlappingMotion_* = from_file::kine.ini:
+        periodic Fourier/Hermite series (T=1), evaluated on
+        time = linspace(0, 1, nt, endpoint=False) via eval_angles_kinematics_file
+      * FlappingMotion_* = kinematics_loader (infile_kineloader=...):
+        the time vector of the kineloader file is used and the angles are read
+        directly from its columns. Kineloader layout (WABBIT
+        LIB/EQUATION/insects/kineloader.f90): 43 columns, 1 header line, angles
+        in RADIANS; per wing w=1..4 (left,right,left2,right2) the columns
+        20+6*(w-1) .. 25+6*(w-1) [1-based] are alpha, alpha_dt, phi, phi_dt,
+        theta, theta_dt.
+
+    Parameters
+    ----------
+    PARAMS   : str   main WABBIT parameter file (insect geometry assumed)
+    wing     : str   'left' | 'right' | 'left2' | 'right2'
+    nt       : int   number of time samples for periodic (from_file) kinematics
+    unit_out : str   'deg' (default) or 'rad'
+
+    Returns
+    -------
+    t, phi, alpha, theta : arrays, angles in unit_out
+    """
+    import os
+    import inifile_tools
+
+    wing = wing.lower()
+    if wing not in ['right', 'left', 'right2', 'left2']:
+        raise ValueError('wing must be either left/right/left2/right2')
+
+    WING_KEYS = {
+        'left':  ("LeftWing",   "WingShapeL",  "FlappingMotion_left",  "x_pivot_l"),
+        'right': ("RightWing",  "WingShapeR",  "FlappingMotion_right", "x_pivot_r"),
+        'left2': ("LeftWing2",  "WingShape2L", "FlappingMotion_left2",  "x_pivot_l2"),
+        'right2':("RightWing2", "WingShape2R", "FlappingMotion_right2", "x_pivot_r2"), }
+
+    if inifile_tools.exists_ini_section(PARAMS, "Insects"):
+        SECTION = "Insects"
+    elif inifile_tools.exists_ini_section(PARAMS, "Insect1"):
+        SECTION = "Insect1"
+    else:
+        raise ValueError("Insect section not found in PARAMS file ?!")
+
+    used = inifile_tools.get_ini_parameter(PARAMS, SECTION, WING_KEYS[wing][0], dtype=bool, default=False)
+    if not used:
+        raise ValueError("Evaluation of kinematics for a wing that is not used in the INI file.")
+
+    root = os.path.dirname(os.path.abspath(PARAMS))
+    motion = inifile_tools.get_ini_parameter(PARAMS, SECTION, WING_KEYS[wing][2], dtype=str).strip()
+
+    if 'from_file::' in motion:
+        file = motion.replace('from_file::', '').strip()
+        if not os.path.isabs(file):
+            file = os.path.join(root, file)
+        # periodic kinematics (Fourier or Hermite series, period T=1)
+        time = np.linspace(0, 1.0, nt, endpoint=False)
+        t, phi, alpha, theta = eval_angles_kinematics_file(file, time=time, unit_out=unit_out)
+
+    elif motion.lower() in ('kinematics_loader', 'kineloader'):
+        file = inifile_tools.get_ini_parameter(PARAMS, SECTION, "infile_kineloader",
+                                               dtype=str, default='').strip()
+        if file == '':
+            raise ValueError("FlappingMotion=%r but infile_kineloader is not set in [%s] of %s"
+                             % (motion, SECTION, PARAMS))
+        if not os.path.isabs(file):
+            file = os.path.join(root, file)
+            
+        # kineloader file: 43 columns, 1 header line, angles in RADIANS
+        data = np.loadtxt(file, skiprows=1)
+            
+        if data.shape[1] < 43:
+            raise ValueError("kineloader file %s has %d columns, expected 43" % (file, data.shape[1]))
+            
+        # time vector from the kineloader file
+        t = data[:, 0]
+        
+        wingID = ['left', 'right', 'left2', 'right2'].index(wing) + 1
+        # 0-based column of alpha
+        b = 19 + 6 * (wingID - 1)                          
+        alpha, phi, theta = data[:, b], data[:, b + 2], data[:, b + 4]
+        
+        if unit_out.lower().startswith('deg'):
+            alpha, phi, theta = np.rad2deg(alpha), np.rad2deg(phi), np.rad2deg(theta)
+        elif not unit_out.lower().startswith('rad'):
+            raise ValueError("unit_out must be 'deg' or 'rad', got %r" % unit_out)
+
+    else:
+        raise ValueError("FlappingMotion_%s=%r in %s is a hardcoded protocol; only "
+                         "from_file::kine.ini and kinematics_loader are supported"
+                         % (wing, motion, PARAMS))
+
+    return t, phi, alpha, theta
+    
 
 def eval_angles_kinematics_file(fname, time=None, unit_out='deg'):
     """
@@ -1231,7 +1328,7 @@ def get_M_b2s(eta, side, unit_in="rad"):
                     [0,  -1,   0],
                     [-se, 0,  -ce]  ])     
     else:
-        raise("Neither right nor left wing")
+        raise ValueError("side must be 'left' or 'right', got %r" % (side,))
         
     return M_stroke   
 
@@ -1346,6 +1443,12 @@ def get_many_M_s2w(alpha, theta, phi, side, unit_in='rad'):
     entries in alpha, theta, phi.
 
     """
+    
+    if unit_in != "rad":
+        alpha = deg2rad(alpha)
+        theta = deg2rad(theta)
+        phi = deg2rad(phi) 
+    
     if side == 'right':            
         ca, sa = np.cos(-alpha), np.sin(-alpha)
         ct, st = np.cos( theta), np.sin( theta)
@@ -1416,6 +1519,10 @@ def get_many_M_b2s(eta, side, unit_in="rad"):
     entries in alpha, theta, phi.
 
     """
+    
+    if unit_in != 'rad':
+        eta = deg2rad(eta)
+    
     ce, se = np.cos(eta), np.sin(eta)
     
     M = np.zeros( (eta.shape[0],3,3))
@@ -1445,6 +1552,9 @@ def get_many_M_b2s(eta, side, unit_in="rad"):
         M[:,2,0] = -se
         M[:,2,1] = 0
         M[:,2,2] = -ce
+        
+    else:
+        raise ValueError("Side must be left or right.")
         
     return M
 
@@ -3545,7 +3655,7 @@ def get_wing_membrane_grid(fname, dx=1e-3, dy=1e-3, return_1D_list=True):
 
 
 
-def get_wing_pointcloud_from_inifile(fname, N=1000, N_contour=128):
+def get_wing_pointcloud_from_inifile(fname, N=1000, N_contour=128, top_and_bottom_surface=False, wing_thickness_default=0.0):
     """
     Returns a list of points (x,y) that are on the wing. The coordinates are 
     understood in the wing frame of reference (w), where 
@@ -3591,6 +3701,7 @@ def get_wing_pointcloud_from_inifile(fname, N=1000, N_contour=128):
         x.append(x_membrane[i])
         y.append(y_membrane[i])
         
+        
     
     polygon = Polygon(poly_list)
     # shapely.plotting.plot_polygon(polygon)
@@ -3623,10 +3734,22 @@ def get_wing_pointcloud_from_inifile(fname, N=1000, N_contour=128):
             
     x, y = np.asarray(x), np.asarray(y)
     
-    # construct pointcloud
-    xw_w_pointcloud = np.zeros( (x.shape[0],3))
-    xw_w_pointcloud[:,0] = x
-    xw_w_pointcloud[:,1] = y
+    if top_and_bottom_surface:
+        wing_thickness = inifile_tools.get_ini_parameter(fname, 'Wing', 'wing_thickness_value', dtype=float, default=wing_thickness_default)
+        
+        # construct pointcloud        
+        xw_w_pointcloud = np.zeros( (2*x.shape[0],3))
+        xw_w_pointcloud[0:x.shape[0],0] = x
+        xw_w_pointcloud[0:x.shape[0],1] = y
+        xw_w_pointcloud[0:x.shape[0],2] = wing_thickness * 0.5
+        xw_w_pointcloud[x.shape[0]:,0] = x
+        xw_w_pointcloud[x.shape[0]:,1] = y
+        xw_w_pointcloud[x.shape[0]:,2] = -wing_thickness * 0.5
+    else:
+        # construct pointcloud
+        xw_w_pointcloud = np.zeros( (x.shape[0],3))
+        xw_w_pointcloud[:,0] = x
+        xw_w_pointcloud[:,1] = y
     
     return xw_w_pointcloud
 
@@ -3934,12 +4057,130 @@ def wing_shape_from_SVG( svg_file, fname_out, contour_color, axis_color, bristle
         
     fid.close()
     
+    
+def get_wingshape_file(PARAMS, wing):
+    """
+    Returns the path to the wing shape file, as defined in the PARAMS ini file.
+    Wing can be right/left/right2/left2.
+    The return sting is either the absolute path (if the PARAMS file is given as an absolute path)
+    or relative to the location of the PARAMS file.
+    """
+    import inifile_tools
+    import os
+    
+    # figure out the insect section
+    if inifile_tools.exists_ini_section(PARAMS, "Insects"):
+        SECTION = "Insects"
+    elif inifile_tools.exists_ini_section(PARAMS, "Insect1"):
+        SECTION = "Insect1"
+    else:
+        raise ValueError("Insect section not found in PARAMS file ?!")
+     
+    WING_KEYS = {
+        'left':  ("LeftWing",   "WingShapeL",  "FlappingMotion_left",  "x_pivot_l"),
+        'right': ("RightWing",  "WingShapeR",  "FlappingMotion_right", "x_pivot_r"),
+        'left2': ("LeftWing2",  "WingShape2L", "FlappingMotion_left2",  "x_pivot_l2"),
+        'right2':("RightWing2", "WingShape2R", "FlappingMotion_right2", "x_pivot_r2"), }
+        
+    root = os.path.dirname(os.path.abspath(PARAMS))
+    
+    fname_shape = inifile_tools.get_ini_parameter(PARAMS, SECTION, WING_KEYS[wing][1], dtype=str)
+    
+    if not "from_file::" in fname_shape:
+        raise ValueError("Works only with wing shapes read from files, not the buildin shapes....")
+     
+    fname_shape = fname_shape.replace('from_file::', '')
+    
+    if not os.path.isabs(PARAMS):
+        fname_shape = os.path.join(root, fname_shape)
+        
+    return fname_shape
+    
+    
+def collision_test_wrapper(PARAMS, nt=250):
+    """
+    Wrapper for collision test, works on an INI file.
+    
+    Automatically checks which wings are active, what their kinematics and hinges are
+    and what their shapes are.
+    Works however only with separate ini files - not with buildin hard-coded kinematics or shapes.
+    """
+    import inifile_tools
+    
+    WING_KEYS = {
+        'left':  ("LeftWing",   "WingShapeL",  "FlappingMotion_left",  "x_pivot_l"),
+        'right': ("RightWing",  "WingShapeR",  "FlappingMotion_right", "x_pivot_r"),
+        'left2': ("LeftWing2",  "WingShape2L", "FlappingMotion_left2",  "x_pivot_l2"),
+        'right2':("RightWing2", "WingShape2R", "FlappingMotion_right2", "x_pivot_r2"), }
+    
+    # figure out the insect section
+    if inifile_tools.exists_ini_section(PARAMS, "Insects"):
+        SECTION = "Insects"
+    elif inifile_tools.exists_ini_section(PARAMS, "Insect1"):
+        SECTION = "Insect1"
+    else:
+        raise ValueError("Insect section not found in PARAMS file ?!")
+        
+    used_R = inifile_tools.get_ini_parameter(PARAMS, SECTION, WING_KEYS["right"][0], dtype=bool, default=False)
+    used_L = inifile_tools.get_ini_parameter(PARAMS, SECTION, WING_KEYS["left"][0], dtype=bool, default=False)
+    
+    used_R2 = inifile_tools.get_ini_parameter(PARAMS, SECTION, WING_KEYS["right2"][0], dtype=bool, default=False)
+    used_L2 = inifile_tools.get_ini_parameter(PARAMS, SECTION, WING_KEYS["left2"][0], dtype=bool, default=False)
+    
+    if not (used_R and used_L):
+        print("wing/wing collision testing makes sense only with at least two wings")
+        return
+        
+    t, phi_R, alpha_R, theta_R = eval_wing_kinematics_inifile(PARAMS, 'right', unit_out='rad', nt=nt)
+    t, phi_L, alpha_L, theta_L = eval_wing_kinematics_inifile(PARAMS, 'left', unit_out='rad', nt=t.shape[0])
+    
+    x_hinge_R  = inifile_tools.get_ini_parameter(PARAMS, SECTION, WING_KEYS["right"][3], dtype=float, vector=True)
+    x_hinge_L  = inifile_tools.get_ini_parameter(PARAMS, SECTION, WING_KEYS["left"][3], dtype=float, vector=True)
+    x_hinge_R2 = inifile_tools.get_ini_parameter(PARAMS, SECTION, WING_KEYS["right2"][3], dtype=float, vector=True, default=[0,0,0])
+    x_hinge_L2 = inifile_tools.get_ini_parameter(PARAMS, SECTION, WING_KEYS["left2"][3], dtype=float, vector=True, default=[0,0,0])
+    
+    wing_thickness_default = inifile_tools.get_ini_parameter(PARAMS, SECTION, "WingThickness", dtype=float, default=0.025)
+    
+    fname_shape_R = get_wingshape_file(PARAMS, 'right')
+    fname_shape_L = get_wingshape_file(PARAMS, 'left')    
+        
+    npoints = 1000    
+    wing_pointcloud_L_w = get_wing_pointcloud_from_inifile(fname_shape_L, N=npoints, top_and_bottom_surface=True, wing_thickness_default=wing_thickness_default)
+    wing_pointcloud_R_w = get_wing_pointcloud_from_inifile(fname_shape_R, N=npoints, top_and_bottom_surface=True, wing_thickness_default=wing_thickness_default)
 
-def collision_test( time, wing_pointcloud_L_w, alpha_L, theta_L, phi_L, x_hinge_L, 
+    eta = inifile_tools.get_ini_parameter(PARAMS, SECTION, 'eta0', dtype=float)
+    eta = deg2rad(eta)
+
+    if (used_R2 and used_L2):        
+        fname_shape_R2 = get_wingshape_file(PARAMS, 'right2')
+        fname_shape_L2 = get_wingshape_file(PARAMS, 'left2')     
+            
+        wing_pointcloud_L2_w = get_wing_pointcloud_from_inifile(fname_shape_L2, N=npoints, top_and_bottom_surface=True, wing_thickness_default=wing_thickness_default)
+        wing_pointcloud_R2_w = get_wing_pointcloud_from_inifile(fname_shape_R2, N=npoints, top_and_bottom_surface=True, wing_thickness_default=wing_thickness_default)
+
+        t, phi_R2, alpha_R2, theta_R2 = eval_wing_kinematics_inifile(PARAMS, 'right2', unit_out='rad', nt=t.shape[0])
+        t, phi_L2, alpha_L2, theta_L2 = eval_wing_kinematics_inifile(PARAMS, 'left2', unit_out='rad', nt=t.shape[0])
+    
+        collision_test(t, eta, 
+                       wing_pointcloud_L_w, alpha_L, theta_L, phi_L, x_hinge_L, 
+                       wing_pointcloud_R_w, alpha_R, theta_R, phi_R, x_hinge_R, 
+                       wing_pointcloud_L2_w, alpha_L2, theta_L2, phi_L2, x_hinge_L2, 
+                       wing_pointcloud_R2_w, alpha_R2, theta_R2, phi_R2, x_hinge_R2, 
+                       verbose=True, hold_on_collision=False, collision_distance_threshold=0.01)    
+    else:
+        collision_test(t, eta, 
+                       wing_pointcloud_L_w, alpha_L, theta_L, phi_L, x_hinge_L, 
+                       wing_pointcloud_R_w, alpha_R, theta_R, phi_R, x_hinge_R, verbose=True, 
+                       hold_on_collision=False, collision_distance_threshold=0.01)
+
+
+def collision_test( time, eta,
+                          wing_pointcloud_L_w, alpha_L, theta_L, phi_L, x_hinge_L, 
                           wing_pointcloud_R_w, alpha_R, theta_R, phi_R, x_hinge_R,
                           wing_pointcloud_L2_w=None, alpha_L2=None, theta_L2=None, phi_L2=None, x_hinge_L2=None, 
                           wing_pointcloud_R2_w=None, alpha_R2=None, theta_R2=None, phi_R2=None, x_hinge_R2=None,
-                          plot_animation=False, hold_on_collision=True, verbose=True ):
+                          plot_animation=False, hold_on_collision=True, verbose=True,
+                          collision_distance_threshold=0.02):
     """
     Check if wings collide. Makes sense only if you have two wings. Body attitude and 
     stroke plane angle do not matter for this routine. Loops over time instances for the check.
@@ -3977,22 +4218,33 @@ def collision_test( time, wing_pointcloud_L_w, alpha_L, theta_L, phi_L, x_hinge_
 
     """
     import matplotlib.pyplot as plt
+    import numpy as np
     
     # the collisions do not depend on the body- or stroke plane axis. 
     # useful only for visualization
-    eta = deg2rad(180)
+    # eta = 0.0#deg2rad(180)
 
-    def closest_distance_pointclouds( p1, p2 ):
-        # implementation with meshgrid allows at least vectorization (two nested
-        # loops are geologically slow, even for just 5k points)
-        x1, x2 = np.meshgrid(p1[:,0], p2[:,0])
-        y1, y2 = np.meshgrid(p1[:,1], p2[:,1])
-        z1, z2 = np.meshgrid(p1[:,2], p2[:,2])
-            
-        d = np.power( np.power(x1-x2, 2) + np.power(y1-y2, 2) + np.power(z1-z2, 2), 0.5 )
-        dist = np.min(d)
-                           
-        return dist    
+    def closest_distance_pointclouds(p1, p2):
+        """
+        Minimum Euclidean distance between two point clouds p1 [N,3] and p2 [M,3].
+    
+        Drop-in replacement for the meshgrid version in insect_tools (still O(N*M)
+        with three NxM temporary arrays on master, see commit cbd03fa): same
+        signature and same return value (scalar min distance over all pairs),
+        but computed with scipy.spatial.cKDTree in O(N log M) time and O(N+M)
+        memory. Only the first three columns (x,y,z) are used, as before.
+        """
+        from scipy.spatial import cKDTree
+    
+        p1 = np.asarray(p1, dtype=float)[:, :3]
+        p2 = np.asarray(p2, dtype=float)[:, :3]
+    
+        if p1.shape[0] == 0 or p2.shape[0] == 0:
+            return np.inf
+    
+        tree = cKDTree(p2)
+        dist, _ = tree.query(p1, k=1)   # exact nearest-neighbor distance for each point of p1
+        return float(np.min(dist))
 
     
     if plot_animation:
@@ -4000,86 +4252,81 @@ def collision_test( time, wing_pointcloud_L_w, alpha_L, theta_L, phi_L, x_hinge_
         ax1 = fig1.add_subplot(111, projection='3d')
 
     collision = np.zeros(time.shape[0])
+    
+    print("Starting collision test with nt=%i time steps" % (time.shape[0]))
     for it in range(time.shape[0]):
         #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # first pair of wings (forewings or in diptera the only wings)
         #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-        ML = get_M_b2w(alpha_L[it], theta_L[it], phi_L[it], eta, 'left')
-        wing_pointcloud_L_g = np.transpose( ML.T @ wing_pointcloud_L_w.T) 
+        if wing_pointcloud_L_w is not None:
+            ML = get_M_b2w(alpha_L[it], theta_L[it], phi_L[it], eta, 'left')
+            wing_pointcloud_L_b = np.transpose( ML.T @ wing_pointcloud_L_w.T) 
+            
+            for dim in range(3):
+                wing_pointcloud_L_b[:,dim] += x_hinge_L[dim]
         
-        MR = get_M_b2w(alpha_R[it], theta_R[it], phi_R[it], eta, 'right')
-        wing_pointcloud_R_g = np.transpose( MR.T @ wing_pointcloud_R_w.T) 
+        if wing_pointcloud_R_w is not None:
+            MR = get_M_b2w(alpha_R[it], theta_R[it], phi_R[it], eta, 'right')
+            wing_pointcloud_R_b = np.transpose( MR.T @ wing_pointcloud_R_w.T) 
         
-        for dim in range(3):
-            wing_pointcloud_L_g[:,dim] += x_hinge_L[dim]
-            wing_pointcloud_R_g[:,dim] += x_hinge_R[dim]
+            for dim in range(3):
+                wing_pointcloud_R_b[:,dim] += x_hinge_R[dim]
         
         #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # second wing pair
         #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         if wing_pointcloud_L2_w is not None:
             ML2 = get_M_b2w(alpha_L2[it], theta_L2[it], phi_L2[it], eta, 'left')
-            wing_pointcloud_L2_g = np.transpose( ML2.T @ wing_pointcloud_L2_w.T) 
+            wing_pointcloud_L2_b = np.transpose( ML2.T @ wing_pointcloud_L2_w.T) 
             
             for dim in range(3):
-                wing_pointcloud_L2_g[:,dim] += x_hinge_L2[dim]
-                
-            # simply append the second wing pair to the pointcloud of the first..    
-            wing_pointcloud_L_g = np.vstack( (wing_pointcloud_L_g, wing_pointcloud_L2_g) )
+                wing_pointcloud_L2_b[:,dim] += x_hinge_L2[dim]
             
         if wing_pointcloud_R2_w is not None:
             MR2 = get_M_b2w(alpha_R2[it], theta_R2[it], phi_R2[it], eta, 'right')
-            wing_pointcloud_R2_g = np.transpose( MR2.T @ wing_pointcloud_R2_w.T) 
+            wing_pointcloud_R2_b = np.transpose( MR2.T @ wing_pointcloud_R2_w.T) 
             
             for dim in range(3):
-                wing_pointcloud_R2_g[:,dim] += x_hinge_R2[dim]
-            
-            # simply append the second wing pair to the pointcloud of the first..
-            wing_pointcloud_R_g = np.vstack( (wing_pointcloud_R_g, wing_pointcloud_R2_g) )
+                wing_pointcloud_R2_b[:,dim] += x_hinge_R2[dim]
             
         
+        # compute the distance between the wings. with the optimized version, this is quite
+        # fast, and we do not check anymore for the symmetry plane (TE, 12/2026)         
+        dist_RL   = closest_distance_pointclouds( wing_pointcloud_R_b, wing_pointcloud_L_b )
+        dist_R2L2 = closest_distance_pointclouds( wing_pointcloud_R2_b, wing_pointcloud_L2_b )
+        dist_RR2  = closest_distance_pointclouds( wing_pointcloud_R_b, wing_pointcloud_R2_b )
+        dist_LL2  = closest_distance_pointclouds( wing_pointcloud_L_b, wing_pointcloud_L2_b )
             
         if plot_animation:
             ax1.cla()
-            ax1.set_xlim([-2,2]) 
-            ax1.set_ylim([-2,2])
-            ax1.set_zlim([-2,2])    
-            ax1.scatter(wing_pointcloud_L_g[:,0], wing_pointcloud_L_g[:,1], wing_pointcloud_L_g[:,2], 'r.')
-            ax1.scatter(wing_pointcloud_R_g[:,0], wing_pointcloud_R_g[:,1], wing_pointcloud_R_g[:,2], 'b.')
-            ax1.set_title('animation')
+            ax1.set_xlim([-1.5, 1.5]) 
+            ax1.set_ylim([-1.5, 1.5])
+            ax1.set_zlim([-1.5, 1.5])   
+            
+            if wing_pointcloud_L_w is not None:
+                ax1.scatter(wing_pointcloud_L_b[:,0], wing_pointcloud_L_b[:,1], wing_pointcloud_L_b[:,2], 'r.')
+            if wing_pointcloud_R_w is not None:
+                ax1.scatter(wing_pointcloud_R_b[:,0], wing_pointcloud_R_b[:,1], wing_pointcloud_R_b[:,2], 'b.')
+            if wing_pointcloud_L2_w is not None:
+                ax1.scatter(wing_pointcloud_L2_b[:,0], wing_pointcloud_L2_b[:,1], wing_pointcloud_L2_b[:,2], 'c.')
+            if wing_pointcloud_R2_w is not None:
+                ax1.scatter(wing_pointcloud_R2_b[:,0], wing_pointcloud_R2_b[:,1], wing_pointcloud_R2_b[:,2], 'm.')
+            ax1.set_title('time=%f \ndistances=( RL=%2.1e R2L2=%2.1e RR2=%2.1e LL2=%2.1e' % (time[it], dist_RL, dist_R2L2, dist_RR2, dist_LL2))
             fig1.canvas.draw()
             fig1.canvas.flush_events()
+            plt.savefig("%05i.png" % (it))
             
-        # print("%f %f" % (min(wing_pointcloud_L_g[:,1]), min(wing_pointcloud_R_g[:,1])) )
         
-        # if either wing crosses the mid-plane, then a collision is possible.
-        # only in those case we compute the expensive exact distance between both wings
-        # This is only required if the wing beat is not symmetric. In the symmetric
-        # case, the 1st condition is sufficient to detect collisions.
-        if min(wing_pointcloud_L_g[:,1]) >= 0.01 or min(wing_pointcloud_R_g[:,1]) <= 0.01:            
-            dist = closest_distance_pointclouds( wing_pointcloud_R_g, wing_pointcloud_L_g )
+        dist = min(dist_RL, dist_R2L2, dist_RR2, dist_LL2)
+        
+        if dist < collision_distance_threshold:
+            if verbose:
+                print('COLLISION (very likely!) t=%2.2f R-L=%2.1e R2-L2=%2.1e R-R2=%2.1e L-L2=%2.1e' 
+                      % (time[it], dist_RL, dist_R2L2, dist_RR2, dist_LL2) )    
+            collision[it] = 1
             
-            if dist < 0.02:
-                if verbose:
-                    print('COLLISION (very likely!) t=%2.2f dist=%e' % (time[it], dist) )    
-                collision[it] = 1
-                
-                if hold_on_collision:                
-                    fig = plt.figure()
-                    ax = fig.add_subplot(111, projection='3d')
-                    ax.cla()
-                    ax.set_xlim([-2,2]) 
-                    ax.set_ylim([-2,2])
-                    ax.set_zlim([-2,2])    
-                    ax.scatter(wing_pointcloud_L_g[:,0], wing_pointcloud_L_g[:,1], wing_pointcloud_L_g[:,2], 'r.')
-                    ax.scatter(wing_pointcloud_R_g[:,0], wing_pointcloud_R_g[:,1], wing_pointcloud_R_g[:,2], 'b.')
-                    ax.set_title('!! Collision detected !!')
-                    fig.canvas.draw()
-                    fig.canvas.flush_events()
-                
-                    break
-        if verbose: 
-            print('no collision at t=%2.2f detected' % (time[it]) )   
+    print("Collision testing done.")
+    print("Over the nt=%i time steps tested, %i wing-wing collisions occured." % (time.shape[0], np.sum(collision)))
     return collision
         
         

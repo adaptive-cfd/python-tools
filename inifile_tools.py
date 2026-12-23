@@ -263,7 +263,12 @@ def check_parameters_for_stupid_errors( file ):
               (penalized, N_geometries, ceta, bcolors.OKBLUE, keta, bcolors.ENDC))
         for i, geom in enumerate(geometries):
             print("   geometry[%i]=%s" % (i+1, geom))
-        print("   soft_penalization_startup= %i" % (get_ini_parameter( file, 'VPM', 'soft_penalization_startup', bool, default=False)))
+        print("   soft_penalization_startup= %i tau=%f" % (  get_ini_parameter( file, 'VPM', 'soft_penalization_startup', bool, default=False),
+                                                             get_ini_parameter( file, 'VPM', 'penalization_startup_tau', float, default=0.20) ))
+        
+        dt_C0 = CFL * dx / c0
+        print("   FYI: free C_eta given CFL condition is %e" % (dt_C0/CFL_eta))
+        
     else:
         print("   use_penalization= %i %s~~~> no penalization used! %s" % 
               (penalized, bcolors.OKBLUE, bcolors.ENDC))
@@ -404,6 +409,7 @@ def check_parameters_for_stupid_errors( file ):
                     
                 print(' --->  h_wing/dx = %s%2.2f%s' % (color, hw/dx, bcolors.ENDC))
                     
+        
    
         #----------------------------------------------------------------------
         # wing motion
@@ -432,6 +438,9 @@ def check_parameters_for_stupid_errors( file ):
                     
                     if not os.path.isfile(fname):
                         bcolors.err('WingKinematics file %s not found !' % (fname) )
+                        
+        # collision testing
+        insect_tools.collision_test_wrapper(file)
                     
         if exists_ini_parameter(file, insect_section, 'L_chord'):
             bcolors.warn("Deprecated (unused) parameter found: Insects::L_chord")
@@ -928,7 +937,7 @@ def get_ini_parameter( inifile, section, keyword, dtype=float, vector=False, def
         if verbose:
             print("Returning default!")
         if not vector:
-            return dtype(default)
+            return dtype(default)    
         else:
             return np.asarray(default)
 
@@ -944,10 +953,12 @@ def get_ini_parameter( inifile, section, keyword, dtype=float, vector=False, def
             value_string = value_string[:i]
             
         if dtype is bool:
-            if value_string=="1" or value_string=="yes":
+            if value_string.lower() in ["1", "yes", ".true.", "true"]:
                 return True
-            else:
+            elif value_string.lower() in ["0", "no", ".false.", "false"]:
                 return False
+            else:
+                raise ValueError("get_ini_parameter: incompatible entry for bool !")
         
         return dtype(value_string)
     else:
@@ -989,6 +1000,11 @@ def exists_ini_parameter( inifile, section, keyword ):
             if ";" in line:
                 i = line.find(';')
                 line = line[:i+1]
+                
+            # remove whitespace
+            line = line.strip()
+            if line == "":
+                continue          
 
             # once found, do not run to next section
             if found_section and line[0] == "[":
