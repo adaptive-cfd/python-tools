@@ -10,6 +10,7 @@ import glob
 import datetime
 import argparse
 import shutil
+import matplotlib.ticker as mtick
 
 if shutil.which('latex'): latex = True
 else: latex = False
@@ -41,8 +42,6 @@ parser.add_argument("-p", "--paramsfile", type=str,
                     try to find an appropriate one in the directory""")
 parser.add_argument("-g", "--plot", action="store_true",
                     help="""Plot a figure.""")
-parser.add_argument("--plot-procs", action="store_true",
-                    help="""Additionally plot the amount of processors over the run.""")
 args = parser.parse_args()
 
 verbose = not args.script_output
@@ -247,16 +246,15 @@ if not verbose:
 #    print( '%3.1f' % (time_left/3600.0) )
     print( f'{time_left/3600.0:3.1f} {cpuh_left} {cpuh_left+cpuh_now}')
     
-    
+
+
 if args.plot:
     import matplotlib.pyplot as plt
 
-    n_plots = 4 + args.plot_procs
+    n_plots = 8
     
     plt.figure(figsize=(8.27, 11.69)) # this is din A4 size
-    a = 1.0
-    # plt.gcf().set_size_inches( [a*10.0, a*15] ) # default 6.4, 4.8
-    
+        
     if not latex: label_now = "Nb"
     else: label_now = "$N_b$"
     plt.subplot(np.ceil(n_plots/2).astype(int),2,1)    
@@ -306,29 +304,73 @@ if args.plot:
     plt.grid(True)
     if latex: c.set_rasterized(True)  # backend has troubles with scatter plots, so lets skip them
     
-    if args.plot_procs:
-        if not latex: label_now = "#CPU"
-        else: label_now = r"\#CPU"   
-        plt.subplot(np.ceil(n_plots/2).astype(int),2,5)    
-        plt.plot( d[:,0], d[:,7], label=label_now )
-        plt.xlabel('time')
-        plt.ylabel(label_now)
-        plt.grid(True)
+    #--------------------------------------------------------------------------
+    # Memory usage
     
-    # plt.show()
+    if not latex: label_now = "memory"
+    else: label_now = "memory"   
+    plt.subplot(np.ceil(n_plots/2).astype(int),2,5)    
+    plt.plot( d[:,0], 100*d[:,3]/d[:,8], label=label_now )
+    plt.xlabel('time')
+    plt.ylabel(label_now)
+    plt.gca().yaxis.set_major_formatter(mtick.PercentFormatter(decimals=0))
+    plt.grid(True)
+    
+    
+    
+    
+    #--------------------------------------------------------------------------
+    # Histogram of performance
+    
+    if not latex: label_now = "cost [CPUs / N / Nrhs]"
+    else: label_now = r"cost [$CPUs / N / N_{RHS}$]"      
+    plt.subplot(np.ceil(n_plots/2).astype(int),2,6)    
+    
+    data = d[:,2]*d[:,7] / (d[:,3]*npoints*nrhs)
+    
+    # 1. Calculate IQR fences
+    q1, q3 = np.percentile(data, [25, 75])
+    iqr = q3 - q1
+    lower_bound = q1 - 1.5 * iqr
+    upper_bound = q3 + 1.5 * iqr
+    
+    # 2. Separate core data from outliers (saving points HDF5)
+    data = data[(data >= lower_bound) & (data <= upper_bound)]
+    plt.hist(data, 100)
+    
+    plt.plot( 2*[np.mean(data)], [0, plt.gca().get_ylim()[-1]], 'r--' )
+    plt.text( 1.01*np.mean(data), 0.90*plt.gca().get_ylim()[-1], 'mean=%2.2e' % (np.mean(data)), color='r')
+    
+    plt.xlabel(label_now)
+    plt.ylabel("histogram count")
+    plt.grid(True)
+    
+    
+    #--------------------------------------------------------------------------
+    # History of NCPU
 
-    plt.tight_layout(pad=0.15)  # Adjust subplots to fit into figure area
+    if not latex: label_now = "#CPU"
+    else: label_now = "$N_{CPU}$"
+    plt.subplot(np.ceil(n_plots/2).astype(int),2,7)    
+    plt.plot( d[:,0], d[:,7], label=label_now )
+    plt.xlabel('time')
+    plt.ylabel(label_now)
+    plt.grid(True)
     
+    #--------------------------------------------------------------------------
+    # History of available blocks
+    
+    if not latex: label_now = "Nb/Ncpu max"
+    else: label_now = "max $N_b / N_{CPU}$"   
+    plt.subplot(np.ceil(n_plots/2).astype(int),2,8)    
+    plt.plot( d[:,0], d[:,8]/d[:,7], label=label_now )
+    plt.xlabel('time')
+    plt.ylabel(label_now)
+    plt.grid(True)
+    
+    
+
+    plt.tight_layout()#pad=0.15)  # Adjust subplots to fit into figure area
+    
+    plt.savefig( os.path.join(dir,'info_performance.pdf'))
     plt.savefig( os.path.join(dir,'info_performance.png'))
-
-    # pdf size is fitted to fill a page with appropriate margins, so that we can include it in a report
-    font_size = plt.rcParams['font.size']
-    pad_in_inches = 0.75 # top, bottom, left, right for DinA4
-    pad_frac = pad_in_inches * plt.gcf().get_dpi() / font_size  # Convert inches to pixel to fraction of font size
-    plt.tight_layout(pad=pad_frac)  # Adjust subplots to fit into figure area
-    plt.subplots_adjust(wspace=0.5)
-    if not latex:
-        plt.savefig( os.path.join(dir,'info_performance.pdf'), backend="pgf")
-    else:
-        plt.savefig( os.path.join(dir,'info_performance.pdf'), backend="pgf")
-
